@@ -12,6 +12,11 @@ type TradeEvent record {|
     string symbol;
     int quantity;
     decimal price;
+    // "none": always succeeds.
+    // "transient": fails the consumer's blocking (seek()) retries, then succeeds.
+    // "persistent": fails every blocking retry, clears once it reaches the retry topic.
+    // "always": fails everywhere, including the retry topic, and lands in the DLT.
+    string failureMode = "none";
 |};
 
 public function main() returns error? {
@@ -25,14 +30,13 @@ public function main() returns error? {
     };
     kafka:Producer producer = check new (kafkaBootstrapServers, producerConfigs);
 
-    // TRADE-003 is the one the consumer is rigged to fail on its first two attempts,
-    // so its offset can be watched being redelivered via seek().
     TradeEvent[] trades = [
         {tradeId: "TRADE-001", symbol: "IBM", quantity: 100, price: 145.20d},
         {tradeId: "TRADE-002", symbol: "MSFT", quantity: 50, price: 310.55d},
-        {tradeId: "TRADE-003", symbol: "AAPL", quantity: 75, price: 189.10d},
-        {tradeId: "TRADE-004", symbol: "GOOG", quantity: 20, price: 2750.00d},
-        {tradeId: "TRADE-005", symbol: "AMZN", quantity: 30, price: 3400.75d}
+        {tradeId: "TRADE-003", symbol: "AAPL", quantity: 75, price: 189.10d, failureMode: "transient"},
+        {tradeId: "TRADE-004", symbol: "GOOG", quantity: 20, price: 2750.00d, failureMode: "persistent"},
+        {tradeId: "TRADE-005", symbol: "AMZN", quantity: 30, price: 3400.75d},
+        {tradeId: "TRADE-006", symbol: "TSLA", quantity: 15, price: 812.40d, failureMode: "always"}
     ];
 
     foreach TradeEvent trade in trades {

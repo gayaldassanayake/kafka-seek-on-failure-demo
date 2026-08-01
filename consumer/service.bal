@@ -1,4 +1,5 @@
 import ballerina/log;
+import ballerina/time;
 import ballerinax/kafka;
 
 configurable string kafkaBootstrapServers = "localhost:9092";
@@ -6,14 +7,15 @@ configurable string saslUsername = "trade_client";
 configurable string saslPassword = "trade-client-secret";
 
 const string TOPIC = "trade-events";
+const string RETRY_TOPIC = "trade-events-retry-30s";
 const string GROUP_ID = "trade-processor-group";
 
-// The tradeId this demo is rigged to fail processing for, on its first
-// FAILURES_BEFORE_SUCCESS attempts, so the seek()-on-failure behaviour is observable.
-const string FLAKY_TRADE_ID = "TRADE-003";
-const int FAILURES_BEFORE_SUCCESS = 2;
+// How many times a failure is retried in place, via seek(), before this consumer
+// gives up blocking the partition and hands the record off to the retry topic instead.
+const int BLOCKING_RETRY_LIMIT = 2;
+const int RETRY_DELAY_SECONDS = 30;
 
-// tradeId -> number of processing attempts made so far.
+// tradeId -> number of processing attempts made so far, in this consumer only.
 map<int> attemptCounts = {};
 
 type TradeEvent record {|
@@ -21,6 +23,7 @@ type TradeEvent record {|
     string symbol;
     int quantity;
     decimal price;
+    string failureMode = "none";
 |};
 
 kafka:ConsumerConfiguration consumerConfigs = {
@@ -38,6 +41,17 @@ kafka:ConsumerConfiguration consumerConfigs = {
 
 listener kafka:Listener tradeEventListener = new (kafkaBootstrapServers, consumerConfigs);
 
+// Used only to hand a record off to the retry topic - a separate, non-blocking concern
+// from the kafka:Listener above.
+final kafka:Producer retryProducer = check new (kafkaBootstrapServers, {
+    securityProtocol: kafka:PROTOCOL_SASL_PLAINTEXT,
+    auth: {
+        username: saslUsername,
+        password: saslPassword,
+        mechanism: kafka:AUTH_SASL_PLAIN
+    }
+});
+
 service on tradeEventListener {
 
     remote function onConsumerRecord(kafka:Caller caller, kafka:BytesConsumerRecord[] records) returns error? {
@@ -54,8 +68,17 @@ service on tradeEventListener {
             int attempt = (attemptCounts[tradeEvent.tradeId] ?: 0) + 1;
             attemptCounts[tradeEvent.tradeId] = attempt;
 
-            if tradeEvent.tradeId == FLAKY_TRADE_ID && attempt <= FAILURES_BEFORE_SUCCESS {
-                log:printWarn("SIMULATED FAILURE - seeking back to retry this offset",
+            boolean succeeds = tradeEvent.failureMode == "none"
+                || (tradeEvent.failureMode == "transient" && attempt > BLOCKING_RETRY_LIMIT);
+
+            if succeeds {
+                log:printInfo("processed trade event", tradeId = tradeEvent.tradeId, symbol = tradeEvent.symbol,
+                        offset = recordOffset.offset, attempt = attempt);
+                continue;
+            }
+
+            if attempt <= BLOCKING_RETRY_LIMIT {
+                log:printWarn("SIMULATED FAILURE - blocking retry via seek()",
                         tradeId = tradeEvent.tradeId, offset = recordOffset.offset, attempt = attempt);
                 kafka:Error? seekResult = caller->seek(recordOffset);
                 if seekResult is kafka:Error {
@@ -64,8 +87,21 @@ service on tradeEventListener {
                 return;
             }
 
-            log:printInfo("processed trade event", tradeId = tradeEvent.tradeId, symbol = tradeEvent.symbol,
-                    offset = recordOffset.offset, attempt = attempt);
+            // Blocking-retry budget exhausted. Rather than keep blocking this partition,
+            // hand the record to the (non-blocking) retry topic and move on.
+            log:printWarn("blocking retries exhausted - escalating to retry topic",
+                    tradeId = tradeEvent.tradeId, offset = recordOffset.offset, topic = RETRY_TOPIC);
+            int dueAt = time:utcNow()[0] + RETRY_DELAY_SECONDS;
+            check retryProducer->send({
+                topic: RETRY_TOPIC,
+                value: rawPayload.toBytes(),
+                headers: {
+                    "due-at": dueAt.toString(),
+                    "orig-topic": recordOffset.partition.topic,
+                    "orig-partition": recordOffset.partition.partition.toString(),
+                    "orig-offset": recordOffset.offset.toString()
+                }
+            });
         }
         check caller->'commit();
         log:printInfo("batch committed");
