@@ -66,3 +66,13 @@ This is the proof, not just a claim:
 cd broker
 docker compose down -v
 ```
+
+## Security notes (this is a local demo, not a deployable config)
+
+- The broker's port is bound to `127.0.0.1` only — it is not reachable from your network.
+- `kafka_server_jaas.conf` contains hardcoded demo credentials for this disposable,
+  loopback-only broker. They aren't real secrets, but don't reuse them or this file
+  beyond the demo.
+- The broker uses `SASL_PLAINTEXT`, which authenticates but does **not** encrypt
+  traffic. That's sufficient to demonstrate the `seek()` pattern this repo is about,
+  but a real deployment should use `SASL_SSL` instead.

@@ -3,7 +3,7 @@ services:
     image: apache/kafka:3.9.2
     container_name: kafka-seek-demo
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       # --- KRaft (no ZooKeeper), single node acting as both broker and controller ---
       - KAFKA_NODE_ID=1
